@@ -1,0 +1,617 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  SpinshotBleDriver,
+  spinshotBle,
+  type BleConnectionState,
+  type SpinshotBleTransport,
+  type SpinshotShot,
+} from './ble/spinshotBle';
+import { isSupabaseConfigured } from './lib/supabase';
+import {
+  COURT_HALF_WIDTH_FT,
+  COURT_LENGTH_FT,
+  COURT_WIDTH_FT,
+  NET_HEIGHT_FT,
+  NET_Y_FT,
+  NVZ_DEPTH_FT,
+  SHOT_NOISE_SIGMA_FT,
+  mockSpinshot,
+  type SimulatedShotResult,
+} from './sim/mockSpinshot';
+
+type TransportMode = 'simulator' | 'ble';
+
+const INITIAL_SHOT: SpinshotShot = {
+  horiz: 10,
+  speed: 11,
+  spin: 2,
+  height: 24,
+  feed: 4,
+};
+
+function formatHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+    .join(' ');
+}
+
+function outcomeBadgeClass(outcome: SimulatedShotResult['outcome']): string {
+  if (outcome === 'in') return 'ok';
+  if (outcome === 'net') return 'err';
+  return 'warn';
+}
+
+export function App() {
+  const [mode, setMode] = useState<TransportMode>('simulator');
+  const [connState, setConnState] = useState<BleConnectionState>(
+    mockSpinshot.state,
+  );
+  const [deviceName, setDeviceName] = useState<string | null>(
+    mockSpinshot.deviceName,
+  );
+  const [slot, setSlot] = useState<number>(1);
+  const [shot, setShot] = useState<SpinshotShot>(INITIAL_SHOT);
+  const [shots, setShots] = useState<SimulatedShotResult[]>([]);
+  const [logs, setLogs] = useState<string[]>([]);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState<boolean>(false);
+
+  const hasWebBluetooth = SpinshotBleDriver.isSupported();
+
+  const transport: SpinshotBleTransport = useMemo(
+    () => (mode === 'simulator' ? mockSpinshot : spinshotBle),
+    [mode],
+  );
+
+  const appendLog = (entry: string) => {
+    const ts = new Date().toLocaleTimeString([], {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    setLogs((prev) => [`[${ts}] ${entry}`, ...prev].slice(0, 24));
+  };
+
+  useEffect(() => {
+    setConnState(transport.state);
+    setDeviceName(transport.deviceName);
+
+    const offState = transport.onStateChange((nextState, nextName) => {
+      setConnState(nextState);
+      setDeviceName(nextName);
+      appendLog(
+        `State -> ${nextState}${nextName ? ` (${nextName})` : ''}`,
+      );
+    });
+
+    const offNotify = transport.onNotification((payload) => {
+      appendLog(`RX (${payload.length}B): ${formatHex(payload)}`);
+    });
+
+    return () => {
+      offState();
+      offNotify();
+    };
+  }, [transport]);
+
+  useEffect(() => {
+    return mockSpinshot.onShot((result) => {
+      setShots((prev) => [result, ...prev].slice(0, 25));
+    });
+  }, []);
+
+  const handleModeSwitch = async (nextMode: TransportMode) => {
+    if (nextMode === mode) return;
+    setErrorMsg(null);
+    if (transport.isConnected) {
+      await transport.disconnect();
+    }
+    setMode(nextMode);
+    appendLog(
+      `Switched to ${nextMode === 'simulator' ? 'Simulator Mode' : 'Live BLE'}`,
+    );
+  };
+
+  const runAction = async (label: string, fn: () => Promise<void>) => {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      await fn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(`${label}: ${msg}`);
+      appendLog(`ERR (${label}): ${msg}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConnectToggle = () => {
+    if (connState === 'connected') {
+      void runAction('Disconnect', () => transport.disconnect());
+    } else {
+      void runAction('Connect', () => transport.connect());
+    }
+  };
+
+  const handleWriteDrill = () => {
+    void runAction('Write Drill', async () => {
+      const packet = await transport.writeSingleShotDrill(slot, shot);
+      appendLog(`TX 0x51 slot ${slot} (${packet.length}B)`);
+    });
+  };
+
+  const handleStartStop = () => {
+    void runAction('Start/Stop', async () => {
+      await transport.sendStartStop();
+      appendLog('TX Start/Stop [50 00]');
+    });
+  };
+
+  const handleQueryStatus = () => {
+    void runAction('Query Status', async () => {
+      await transport.queryStatus();
+      appendLog('TX Query Status [50 4F]');
+    });
+  };
+
+  const handleFireSimShot = () => {
+    setErrorMsg(null);
+    const result = mockSpinshot.fireShot(shot);
+    appendLog(
+      `Sim #${result.shotNumber}: (${result.landing.x.toFixed(1)}, ${result.landing.y.toFixed(1)}) ft · ${result.outcome}`,
+    );
+  };
+
+  const latestShot = shots[0] ?? null;
+  const env = latestShot?.environment ?? mockSpinshot.getEnvironment();
+
+  // Map court coordinates (X in [-10, 10], Y in [0, 44]) into SVG viewBox (240 x 480)
+  // Pad 20px horizontally (10px/ft) and 20px vertically (10px/ft), Y=44 at top, Y=0 at bottom.
+  const toSvgX = (xFt: number) => 20 + (xFt + COURT_HALF_WIDTH_FT) * 10;
+  const toSvgY = (yFt: number) => 20 + (COURT_LENGTH_FT - yFt) * 10;
+
+  return (
+    <div className="app-shell">
+      <header className="top-bar">
+        <div className="brand">
+          <div className="brand-mark">
+            <img src="/icon.svg" alt="Spinshot Adaptive Lab icon" />
+          </div>
+          <div>
+            <h1>Spinshot Adaptive Lab</h1>
+            <p>pbmachdoe · Adaptive DOE &amp; Ball-Machine Workbench</p>
+          </div>
+        </div>
+
+        <div className="top-controls">
+          <div
+            className="mode-toggle"
+            role="group"
+            aria-label="Driver mode toggle"
+          >
+            <button
+              type="button"
+              className={`mode-btn ${mode === 'simulator' ? 'active' : ''}`}
+              aria-pressed={mode === 'simulator'}
+              onClick={() => void handleModeSwitch('simulator')}
+            >
+              Simulator Mode
+            </button>
+            <button
+              type="button"
+              className={`mode-btn ${mode === 'ble' ? 'active live' : ''}`}
+              aria-pressed={mode === 'ble'}
+              onClick={() => void handleModeSwitch('ble')}
+            >
+              Live BLE
+            </button>
+          </div>
+
+          <span className="pill">
+            <span
+              className={`pill-dot ${connState === 'connected' ? 'ok' : ''}`}
+            />
+            {connState === 'connected'
+              ? deviceName ?? 'Connected'
+              : connState === 'connecting'
+                ? 'Connecting...'
+                : 'Disconnected'}
+          </span>
+
+          <span className="pill">
+            <span className={`pill-dot ${isSupabaseConfigured ? 'ok' : ''}`} />
+            Supabase: {isSupabaseConfigured ? 'Ready' : 'No env'}
+          </span>
+        </div>
+      </header>
+
+      {errorMsg && (
+        <div className="error-banner" role="alert" style={{ marginTop: '1rem' }}>
+          {errorMsg}
+        </div>
+      )}
+
+      <main className="workbench">
+        <div className="stack">
+          <section className="card">
+            <div className="card-header">
+              <div>
+                <span className="card-kicker">
+                  {mode === 'simulator' ? 'Physics Simulator' : 'Web Bluetooth NUS'}
+                </span>
+                <h2>Machine Transport</h2>
+              </div>
+              {mode === 'ble' && !hasWebBluetooth && (
+                <span className="pill">
+                  <span className="pill-dot err" />
+                  BLE Unavailable
+                </span>
+              )}
+            </div>
+
+            <div className="btn-row">
+              <button
+                type="button"
+                className={`btn ${connState === 'connected' ? 'btn-danger' : 'btn-primary'}`}
+                disabled={busy || (mode === 'ble' && !hasWebBluetooth)}
+                onClick={handleConnectToggle}
+              >
+                {connState === 'connected'
+                  ? 'Disconnect'
+                  : mode === 'simulator'
+                    ? 'Connect Simulator'
+                    : 'Pair Spinshot BLE'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy || connState !== 'connected'}
+                onClick={handleStartStop}
+              >
+                Start / Stop
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy || connState !== 'connected'}
+                onClick={handleQueryStatus}
+              >
+                Query Status
+              </button>
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-header">
+              <div>
+                <span className="card-kicker">0x51 Single-Shot Drill</span>
+                <h2>Shot Parameters</h2>
+              </div>
+              <span className="pill">Slot {slot}</span>
+            </div>
+
+            <div className="slider-grid">
+              <div className="field">
+                <label htmlFor="slot-range">
+                  Drill Slot <strong>{slot}</strong>
+                </label>
+                <input
+                  id="slot-range"
+                  type="range"
+                  min={1}
+                  max={12}
+                  value={slot}
+                  onChange={(e) => setSlot(Number(e.target.value))}
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="horiz-range">
+                  Horiz (1–20) <strong>{shot.horiz}</strong>
+                </label>
+                <input
+                  id="horiz-range"
+                  type="range"
+                  min={1}
+                  max={20}
+                  value={shot.horiz}
+                  onChange={(e) =>
+                    setShot((s) => ({ ...s, horiz: Number(e.target.value) }))
+                  }
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="speed-range">
+                  Speed (1–20) <strong>{shot.speed}</strong>
+                </label>
+                <input
+                  id="speed-range"
+                  type="range"
+                  min={1}
+                  max={20}
+                  value={shot.speed}
+                  onChange={(e) =>
+                    setShot((s) => ({ ...s, speed: Number(e.target.value) }))
+                  }
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="spin-range">
+                  Spin (-9..+9) <strong>{shot.spin > 0 ? `+${shot.spin}` : shot.spin}</strong>
+                </label>
+                <input
+                  id="spin-range"
+                  type="range"
+                  min={-9}
+                  max={9}
+                  value={shot.spin}
+                  onChange={(e) =>
+                    setShot((s) => ({ ...s, spin: Number(e.target.value) }))
+                  }
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="height-range">
+                  Height (1–50) <strong>{shot.height}</strong>
+                </label>
+                <input
+                  id="height-range"
+                  type="range"
+                  min={1}
+                  max={50}
+                  value={shot.height}
+                  onChange={(e) =>
+                    setShot((s) => ({ ...s, height: Number(e.target.value) }))
+                  }
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="feed-range">
+                  Feed (1–10s) <strong>{shot.feed}</strong>
+                </label>
+                <input
+                  id="feed-range"
+                  type="range"
+                  min={1}
+                  max={10}
+                  value={shot.feed}
+                  onChange={(e) =>
+                    setShot((s) => ({ ...s, feed: Number(e.target.value) }))
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || connState !== 'connected'}
+                onClick={handleWriteDrill}
+              >
+                Send 0x51 Drill Packet
+              </button>
+              {mode === 'simulator' && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={handleFireSimShot}
+                  >
+                    Fire Simulated Shot
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      mockSpinshot.resetEnvironment();
+                      setShots([]);
+                      appendLog('Reset simulator wind, battery, and scatter');
+                    }}
+                  >
+                    Reset Sim
+                  </button>
+                </>
+              )}
+            </div>
+          </section>
+
+          <section className="card">
+            <div className="card-header">
+              <div>
+                <span className="card-kicker">Transport Log</span>
+                <h2>Command &amp; Notify Stream</h2>
+              </div>
+            </div>
+            <ul className="log-list">
+              {logs.length === 0 ? (
+                <li>No BLE or simulator events yet.</li>
+              ) : (
+                logs.map((line, i) => <li key={`${line}-${i}`}>{line}</li>)
+              )}
+            </ul>
+          </section>
+        </div>
+
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <span className="card-kicker">
+                {COURT_WIDTH_FT}×{COURT_LENGTH_FT} ft Court · Net Y={NET_Y_FT} ft ({NET_HEIGHT_FT.toFixed(1)} ft)
+              </span>
+              <h2>Trajectory &amp; Shot Telemetry</h2>
+            </div>
+            <span className="pill">σ = {SHOT_NOISE_SIGMA_FT} ft</span>
+          </div>
+
+          <div className="court-wrap">
+            <svg
+              className="court-svg"
+              viewBox="0 0 240 480"
+              role="img"
+              aria-label="20 by 44 foot pickleball court with simulated landing points"
+            >
+              {/* Outer apron */}
+              <rect x="0" y="0" width="240" height="480" fill="#0d1b2e" />
+
+              {/* Playing court: 20ft x 44ft */}
+              <rect
+                x="20"
+                y="20"
+                width="200"
+                height="440"
+                fill="#183861"
+                stroke="#eef4ff"
+                strokeWidth="2"
+              />
+
+              {/* Non-Volley Zones (Kitchen): 7 ft each side of Y=22 */}
+              <rect
+                x="20"
+                y={toSvgY(NET_Y_FT + NVZ_DEPTH_FT)}
+                width="200"
+                height={NVZ_DEPTH_FT * 20}
+                fill="rgba(56, 189, 248, 0.16)"
+                stroke="#93c5fd"
+                strokeWidth="1.2"
+              />
+
+              {/* Center service lines */}
+              <line
+                x1={toSvgX(0)}
+                y1={toSvgY(COURT_LENGTH_FT)}
+                x2={toSvgX(0)}
+                y2={toSvgY(NET_Y_FT + NVZ_DEPTH_FT)}
+                stroke="#eef4ff"
+                strokeWidth="1.2"
+                strokeOpacity="0.6"
+              />
+              <line
+                x1={toSvgX(0)}
+                y1={toSvgY(NET_Y_FT - NVZ_DEPTH_FT)}
+                x2={toSvgX(0)}
+                y2={toSvgY(0)}
+                stroke="#eef4ff"
+                strokeWidth="1.2"
+                strokeOpacity="0.6"
+              />
+
+              {/* Net at Y = 22 ft */}
+              <line
+                x1="14"
+                y1={toSvgY(NET_Y_FT)}
+                x2="226"
+                y2={toSvgY(NET_Y_FT)}
+                stroke="#d9f94b"
+                strokeWidth="2.5"
+                strokeDasharray="5 3"
+              />
+
+              {/* Machine position at (0, 0) */}
+              <circle cx={toSvgX(0)} cy={toSvgY(0)} r="5.5" fill="#d9f94b" />
+
+              {/* Latest trajectory ground projection */}
+              {latestShot && latestShot.trajectory.length > 1 && (
+                <polyline
+                  fill="none"
+                  stroke="#d9f94b"
+                  strokeOpacity="0.55"
+                  strokeWidth="1.8"
+                  points={latestShot.trajectory
+                    .map(
+                      (pt) =>
+                        `${toSvgX(pt.x).toFixed(1)},${toSvgY(pt.y).toFixed(1)}`,
+                    )
+                    .join(' ')}
+                />
+              )}
+
+              {/* Recent landing scatter */}
+              {shots
+                .slice()
+                .reverse()
+                .map((s, idx, arr) => {
+                  const isLatest = idx === arr.length - 1;
+                  const fill =
+                    s.outcome === 'in'
+                      ? '#34d399'
+                      : s.outcome === 'net'
+                        ? '#f87171'
+                        : '#fbbf24';
+                  return (
+                    <circle
+                      key={s.shotNumber}
+                      cx={toSvgX(s.landing.x)}
+                      cy={toSvgY(s.landing.y)}
+                      r={isLatest ? 5 : 3.2}
+                      fill={fill}
+                      fillOpacity={isLatest ? 1 : 0.65}
+                      stroke={isLatest ? '#ffffff' : 'none'}
+                      strokeWidth={isLatest ? 1.5 : 0}
+                    />
+                  );
+                })}
+            </svg>
+
+            <div className="stack">
+              <div className="metrics-grid">
+                <div className="metric">
+                  <div className="metric-label">Outcome</div>
+                  <div
+                    className={`metric-val ${latestShot ? outcomeBadgeClass(latestShot.outcome) : ''}`}
+                  >
+                    {latestShot ? latestShot.outcome.toUpperCase() : '—'}
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">Landing (X, Y)</div>
+                  <div className="metric-val">
+                    {latestShot
+                      ? `${latestShot.landing.x.toFixed(1)}, ${latestShot.landing.y.toFixed(1)} ft`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">Net Clearance</div>
+                  <div className="metric-val">
+                    {latestShot && latestShot.netHeightFt !== null
+                      ? `${(latestShot.netHeightFt - NET_HEIGHT_FT >= 0 ? '+' : '')}${(latestShot.netHeightFt - NET_HEIGHT_FT).toFixed(2)} ft`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">Exit Speed / Spin</div>
+                  <div className="metric-val">
+                    {latestShot
+                      ? `${(latestShot.launchSpeedFtPerSec * 0.6818).toFixed(1)} mph / ${Math.round(latestShot.spinRpm)} rpm`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">Wind (X, Y)</div>
+                  <div className="metric-val">
+                    {env.windXFtPerSec.toFixed(2)}, {env.windYFtPerSec.toFixed(2)} ft/s
+                  </div>
+                </div>
+                <div className="metric">
+                  <div className="metric-label">Battery Drift</div>
+                  <div className="metric-val">
+                    {env.batteryPct.toFixed(1)}% ({env.shotsFired} balls)
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+export default App;
