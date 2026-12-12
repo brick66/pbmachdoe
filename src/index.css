@@ -382,3 +382,348 @@ body {
   background: var(--bg-elevated);
   border: 1px solid rgba(37, 54, 84, 0.65);
 }
+
+.telemetry-visuals {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--border);
+}
+
+.subpanel {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.subpanel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.subpanel-head h3 {
+  margin: 0.1rem 0 0;
+  font-size: 0.94rem;
+}
+
+.legend-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.74rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.legend-swatch {
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.legend-swatch.preview {
+  background: var(--blue);
+}
+
+.legend-swatch.actual {
+  background: var(--accent);
+}
+
+.legend-swatch.actual.net {
+  background: var(--danger);
+}
+
+.traj-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 9px;
+  background: #0b1526;
+  border: 1px solid rgba(37, 54, 84, 0.8);
+}
+
+.axis-label {
+  fill: #93a7c8;
+  font-size: 9px;
+  font-family: var(--font-mono);
+}
+
+.axis-label.accent {
+  fill: #d9f94b;
+  font-weight: 600;
+}
+
+.axis-label.bright {
+  fill: #eef4ff;
+  font-weight: 600;
+}
+
+.traj-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.traj-footer strong {
+  color: var(--text);
+}
+
+.spin-badge {
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+}
+
+.spin-badge.topspin {
+  color: #fdba74;
+  border-color: rgba(249, 115, 22, 0.5);
+  background: rgba(249, 115, 22, 0.12);
+}
+
+.spin-badge.backspin {
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.spin-subpanel {
+  padding: 0.78rem 0.85rem;
+  gap: 0.65rem;
+}
+
+.spin-display {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
+  gap: 1rem;
+  align-items: center;
+}
+
+.spin-display.compact {
+  grid-template-columns: 1fr;
+  justify-items: center;
+  gap: 0.7rem;
+}
+
+.spin-display.compact .spin-stage {
+  width: 100%;
+  max-width: 196px;
+  aspect-ratio: 180 / 158;
+  height: auto;
+}
+
+.spin-display.compact .spin-ball {
+  top: 0;
+  width: 30%;
+  height: auto;
+  aspect-ratio: 1 / 1;
+}
+
+.spin-display.compact .spin-ball svg {
+  width: 100%;
+  height: 100%;
+}
+
+.spin-display.compact .spin-rpm-readout {
+  justify-content: center;
+}
+
+.spin-display.compact .spin-rpm-num {
+  font-size: 1.35rem;
+}
+
+@media (max-width: 480px) {
+  .spin-display {
+    grid-template-columns: 1fr;
+    justify-items: center;
+  }
+}
+
+.spin-stage {
+  position: relative;
+  width: 132px;
+  height: 132px;
+  border-radius: 12px;
+  background: #0b1526;
+  border: 1px solid rgba(37, 54, 84, 0.8);
+  display: grid;
+  place-items: center;
+}
+
+.spin-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.spin-ball {
+  position: relative;
+  top: -3px;
+  width: 58px;
+  height: 58px;
+  display: grid;
+  place-items: center;
+}
+
+@keyframes ballSpinCw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ballSpinCcw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
+.spin-ball.cw {
+  animation: ballSpinCw var(--spin-duration, 1.2s) linear infinite;
+}
+
+.spin-ball.ccw {
+  animation: ballSpinCcw var(--spin-duration, 1.2s) linear infinite;
+}
+
+.spin-stats {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.spin-rpm-readout {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+}
+
+.spin-rpm-num {
+  font-family: var(--font-mono);
+  font-size: 1.55rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.spin-rpm-unit {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.spin-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.spin-meter-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    rgba(56, 189, 248, 0.5) 0%,
+    rgba(147, 167, 200, 0.2) 50%,
+    rgba(249, 115, 22, 0.55) 100%
+  );
+  border: 1px solid var(--border);
+}
+
+.spin-meter-center {
+  position: absolute;
+  left: 50%;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  background: var(--text-muted);
+  transform: translateX(-50%);
+}
+
+.spin-meter-thumb {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 2px solid #0b1320;
+  transform: translate(-50%, -50%);
+  transition: left 0.12s ease;
+}
+
+.spin-meter-thumb.topspin {
+  background: #f97316;
+}
+
+.spin-meter-thumb.backspin {
+  background: #38bdf8;
+}
+
+.spin-meter-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.7rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.spin-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.spin-kv-grid > div {
+  background: rgba(11, 19, 32, 0.55);
+  border: 1px solid rgba(37, 54, 84, 0.75);
+  border-radius: 8px;
+  padding: 0.45rem 0.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.spin-kv-grid span {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.spin-kv-grid strong {
+  font-size: 0.82rem;
+  font-family: var(--font-mono);
+  color: var(--text);
+}

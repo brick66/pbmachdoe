@@ -16,13 +16,42 @@ export const COURT_WIDTH_FT = 20;
 export const COURT_HALF_WIDTH_FT = COURT_WIDTH_FT / 2; // 10 ft
 export const COURT_LENGTH_FT = 44;
 export const NET_Y_FT = 22;
-export const NET_HEIGHT_FT = 3.0;
+export const NET_CENTER_HEIGHT_FT = 34 / 12; // 34" at court center (X = 0)
+export const NET_POST_HEIGHT_FT = 36 / 12; // 36" at net posts (|X| = 11 ft)
+export const NET_POST_X_FT = 11; // Standard 22 ft post spacing (1 ft outside 20 ft court)
+export const NET_HEIGHT_FT = NET_CENTER_HEIGHT_FT;
 export const NVZ_DEPTH_FT = 7; // Non-Volley Zone (kitchen): 22..29 ft on far side
+
+/**
+ * Net height profile across the court width: 34" at center (X = 0) rising smoothly
+ * to 36" at the posts (|X| = 11 ft).
+ */
+export function getNetHeightAtX(xFt: number): number {
+  const frac = Math.min(1, Math.abs(xFt) / NET_POST_X_FT);
+  return (
+    NET_CENTER_HEIGHT_FT +
+    (NET_POST_HEIGHT_FT - NET_CENTER_HEIGHT_FT) * frac * frac
+  );
+}
 
 export const SHOT_NOISE_SIGMA_FT = 0.4;
 
+// Physical Spinshot machine dimensions & internal ball release point (front edge on baseline Y = 0)
+export const MACHINE_WIDTH_FT = 12 / 12; // 12"
+export const MACHINE_DEPTH_FT = 18 / 12; // 18"
+export const MACHINE_TOTAL_HEIGHT_FT = 21.5 / 12; // 21.5" from ground to top
+export const MACHINE_BODY_HEIGHT_FT = 19 / 12; // 19" cabinet height
+export const MACHINE_FOOT_HEIGHT_FT =
+  MACHINE_TOTAL_HEIGHT_FT - MACHINE_BODY_HEIGHT_FT; // 2.5" base clearance
+export const MACHINE_BALL_LEFT_OFFSET_FT = 8 / 12; // 8" from machine -X edge to ball center (midline)
+export const MACHINE_BALL_RIGHT_OFFSET_FT =
+  MACHINE_WIDTH_FT - MACHINE_BALL_LEFT_OFFSET_FT; // 4" from machine +X edge to ball center
+
+export const LAUNCH_X_FT = 0; // Ball center on court midline
+export const LAUNCH_Y_FT = -5 / 12; // 5" back from front edge at baseline (Y = 0)
+export const LAUNCH_HEIGHT_FT = 11 / 12; // 11" up from ground
+
 const GRAVITY_FT_S2 = 32.174;
-const LAUNCH_HEIGHT_FT = 2.6;
 const BALL_MASS_SLUGS = 0.00178; // ~26 g pickleball
 const BALL_RADIUS_FT = 0.1214; // ~74 mm diameter
 const BALL_AREA_FT2 = Math.PI * BALL_RADIUS_FT * BALL_RADIUS_FT;
@@ -58,6 +87,7 @@ export interface SimulatedShotResult {
   landing: { x: number; y: number };
   noiseFt: { dx: number; dy: number };
   netHeightFt: number | null;
+  netTapeHeightFt: number;
   clearedNet: boolean;
   flightTimeSec: number;
   maxHeightFt: number;
@@ -256,15 +286,15 @@ export function simulatePickleballShot(
     baseSpeedFtPerSec * spinSlipFactor * heightLoadFactor * batteryFactor;
 
   // Nonlinear elevation coupling:
-  // Actuator linkage maps height to 5..31 deg, coupled with spin wheel-pinch deflection
+  // Actuator linkage maps height to 6..36 deg, coupled with spin wheel-pinch deflection
   // and slight yaw-induced elevation sag at wide horizontal angles.
   const baseElevationDeg =
-    5 + 26 * (0.85 * heightNorm + 0.15 * Math.sin(heightNorm * Math.PI * 0.5));
+    6 + 30 * (0.85 * heightNorm + 0.15 * Math.sin(heightNorm * Math.PI * 0.5));
   const spinPinchDeg = -2.4 * spinNorm * (0.4 + 0.6 * speedNorm);
   const horizElevationCouplingDeg = -0.8 * horizNorm * horizNorm;
   const launchElevationDeg = clamp(
     baseElevationDeg + spinPinchDeg + horizElevationCouplingDeg,
-    2,
+    3,
     45,
   );
 
@@ -290,8 +320,8 @@ export function simulatePickleballShot(
   const azimRad = (launchAzimuthDeg * Math.PI) / 180;
 
   let state: BallState = {
-    x: 0,
-    y: 0,
+    x: LAUNCH_X_FT,
+    y: LAUNCH_Y_FT,
     z: LAUNCH_HEIGHT_FT,
     vx: launchSpeedFtPerSec * Math.cos(elevRad) * Math.sin(azimRad),
     vy: launchSpeedFtPerSec * Math.cos(elevRad) * Math.cos(azimRad),
@@ -303,6 +333,7 @@ export function simulatePickleballShot(
   let t = 0;
   let maxHeightFt = state.z;
   let netHeightFt: number | null = null;
+  let netTapeHeightFt = NET_CENTER_HEIGHT_FT;
   let clearedNet = true;
 
   const trajectory: TrajectoryPoint[] = [{ t: 0, x: state.x, y: state.y, z: state.z }];
@@ -318,15 +349,16 @@ export function simulatePickleballShot(
       maxHeightFt = next.z;
     }
 
-    // Check net plane crossing at Y = 22 ft
+    // Check net plane crossing at Y = 22 ft (34" center -> 36" at posts)
     if (netHeightFt === null && prev.y < NET_Y_FT && next.y >= NET_Y_FT) {
       const frac = (NET_Y_FT - prev.y) / (next.y - prev.y);
       const zAtNet = prev.z + frac * (next.z - prev.z);
       const xAtNet = prev.x + frac * (next.x - prev.x);
       const tAtNet = t + frac * dt;
       netHeightFt = zAtNet;
+      netTapeHeightFt = getNetHeightAtX(xAtNet);
 
-      if (zAtNet < NET_HEIGHT_FT) {
+      if (zAtNet < netTapeHeightFt) {
         clearedNet = false;
         trajectory.push({ t: tAtNet, x: xAtNet, y: NET_Y_FT, z: zAtNet });
         state = { ...next, x: xAtNet, y: NET_Y_FT, z: zAtNet };
@@ -397,6 +429,7 @@ export function simulatePickleballShot(
     landing,
     noiseFt: { dx, dy },
     netHeightFt,
+    netTapeHeightFt,
     clearedNet,
     flightTimeSec: t,
     maxHeightFt,

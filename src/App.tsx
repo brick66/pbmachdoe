@@ -11,13 +11,24 @@ import {
   COURT_HALF_WIDTH_FT,
   COURT_LENGTH_FT,
   COURT_WIDTH_FT,
-  NET_HEIGHT_FT,
+  LAUNCH_X_FT,
+  LAUNCH_Y_FT,
+  MACHINE_BALL_LEFT_OFFSET_FT,
+  MACHINE_DEPTH_FT,
+  MACHINE_WIDTH_FT,
+  NET_CENTER_HEIGHT_FT,
+  NET_POST_HEIGHT_FT,
   NET_Y_FT,
   NVZ_DEPTH_FT,
   SHOT_NOISE_SIGMA_FT,
   mockSpinshot,
+  simulatePickleballShot,
   type SimulatedShotResult,
 } from './sim/mockSpinshot';
+import {
+  BallSpinDisplay,
+  TrajectoryCurveDisplay,
+} from './components/TrajectoryAndSpinDisplay';
 
 type TransportMode = 'simulator' | 'ble';
 
@@ -166,6 +177,16 @@ export function App() {
 
   const latestShot = shots[0] ?? null;
   const env = latestShot?.environment ?? mockSpinshot.getEnvironment();
+
+  const previewShot = useMemo(
+    () =>
+      simulatePickleballShot(shot, env, {
+        slot,
+        shotNumber: 0,
+        includeNoise: false,
+      }),
+    [shot, slot, env.windXFtPerSec, env.windYFtPerSec, env.batteryPct],
+  );
 
   // Map court coordinates (X in [-10, 10], Y in [0, 44]) into SVG viewBox (240 x 480)
   // Pad 20px horizontally (10px/ft) and 20px vertically (10px/ft), Y=44 at top, Y=0 at bottom.
@@ -443,7 +464,7 @@ export function App() {
           <div className="card-header">
             <div>
               <span className="card-kicker">
-                {COURT_WIDTH_FT}×{COURT_LENGTH_FT} ft Court · Net Y={NET_Y_FT} ft ({NET_HEIGHT_FT.toFixed(1)} ft)
+                {COURT_WIDTH_FT}×{COURT_LENGTH_FT} ft Court · Net Y={NET_Y_FT} ft ({Math.round(NET_CENTER_HEIGHT_FT * 12)}"–{Math.round(NET_POST_HEIGHT_FT * 12)}")
               </span>
               <h2>Trajectory &amp; Shot Telemetry</h2>
             </div>
@@ -453,12 +474,12 @@ export function App() {
           <div className="court-wrap">
             <svg
               className="court-svg"
-              viewBox="0 0 240 480"
+              viewBox="0 0 240 492"
               role="img"
-              aria-label="20 by 44 foot pickleball court with simulated landing points"
+              aria-label="20 by 44 foot pickleball court with Spinshot machine at baseline and simulated landing points"
             >
               {/* Outer apron */}
-              <rect x="0" y="0" width="240" height="480" fill="#0d1b2e" />
+              <rect x="0" y="0" width="240" height="492" fill="#0d1b2e" />
 
               {/* Playing court: 20ft x 44ft */}
               <rect
@@ -513,8 +534,77 @@ export function App() {
                 strokeDasharray="5 3"
               />
 
-              {/* Machine position at (0, 0) */}
-              <circle cx={toSvgX(0)} cy={toSvgY(0)} r="5.5" fill="#d9f94b" />
+              {/* Spinshot machine top view: 12" wide x 18" deep, front edge on baseline (Y=0),
+                  ball center (8" from -X edge, 4" from +X edge) aligned to court midline (X=0) */}
+              <g aria-label="Spinshot ball machine positioned on baseline">
+                <rect
+                  x={toSvgX(-MACHINE_BALL_LEFT_OFFSET_FT)}
+                  y={toSvgY(0)}
+                  width={MACHINE_WIDTH_FT * 10}
+                  height={MACHINE_DEPTH_FT * 10}
+                  rx="1.5"
+                  fill="#1e293b"
+                  stroke="#94a3b8"
+                  strokeWidth="1.2"
+                />
+                {/* Front edge highlight flush with baseline Y = 0 */}
+                <line
+                  x1={toSvgX(-MACHINE_BALL_LEFT_OFFSET_FT)}
+                  y1={toSvgY(0)}
+                  x2={toSvgX(-MACHINE_BALL_LEFT_OFFSET_FT + MACHINE_WIDTH_FT)}
+                  y2={toSvgY(0)}
+                  stroke="#d9f94b"
+                  strokeWidth="1.6"
+                />
+                {/* Court midline alignment tick through machine */}
+                <line
+                  x1={toSvgX(LAUNCH_X_FT)}
+                  y1={toSvgY(0)}
+                  x2={toSvgX(LAUNCH_X_FT)}
+                  y2={toSvgY(-MACHINE_DEPTH_FT)}
+                  stroke="#38bdf8"
+                  strokeOpacity="0.45"
+                  strokeWidth="0.9"
+                  strokeDasharray="2 1.5"
+                />
+                {/* Internal ball release point: X = 0 (midline), Y = -5" back from front edge */}
+                <circle
+                  cx={toSvgX(LAUNCH_X_FT)}
+                  cy={toSvgY(LAUNCH_Y_FT)}
+                  r="2.8"
+                  fill="#d9f94b"
+                  stroke="#0b1320"
+                  strokeWidth="0.9"
+                />
+              </g>
+
+              {/* Live deterministic preview ground path & target crosshair */}
+              {previewShot.trajectory.length > 1 && (
+                <>
+                  <polyline
+                    fill="none"
+                    stroke="#38bdf8"
+                    strokeOpacity="0.6"
+                    strokeWidth="1.5"
+                    strokeDasharray="4 3"
+                    points={previewShot.trajectory
+                      .map(
+                        (pt) =>
+                          `${toSvgX(pt.x).toFixed(1)},${toSvgY(pt.y).toFixed(1)}`,
+                      )
+                      .join(' ')}
+                  />
+                  <circle
+                    cx={toSvgX(previewShot.nominalLanding.x)}
+                    cy={toSvgY(previewShot.nominalLanding.y)}
+                    r="5.5"
+                    fill="none"
+                    stroke="#38bdf8"
+                    strokeWidth="1.5"
+                    strokeDasharray="2 2"
+                  />
+                </>
+              )}
 
               {/* Latest trajectory ground projection */}
               {latestShot && latestShot.trajectory.length > 1 && (
@@ -581,7 +671,7 @@ export function App() {
                   <div className="metric-label">Net Clearance</div>
                   <div className="metric-val">
                     {latestShot && latestShot.netHeightFt !== null
-                      ? `${(latestShot.netHeightFt - NET_HEIGHT_FT >= 0 ? '+' : '')}${(latestShot.netHeightFt - NET_HEIGHT_FT).toFixed(2)} ft`
+                      ? `${latestShot.netHeightFt - latestShot.netTapeHeightFt >= 0 ? '+' : ''}${(latestShot.netHeightFt - latestShot.netTapeHeightFt).toFixed(2)} ft`
                       : '—'}
                   </div>
                 </div>
@@ -606,8 +696,14 @@ export function App() {
                   </div>
                 </div>
               </div>
+
+              <BallSpinDisplay previewShot={previewShot} />
             </div>
           </div>
+          <TrajectoryCurveDisplay
+            previewShot={previewShot}
+            latestShot={latestShot}
+          />
         </section>
       </main>
     </div>
