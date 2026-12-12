@@ -29,6 +29,9 @@ import {
   BallSpinDisplay,
   TrajectoryCurveDisplay,
 } from './components/TrajectoryAndSpinDisplay';
+import { CourtCameraView } from './vision/CourtCameraView';
+import type { BounceEvent } from './vision/bounceDetector';
+import type { Point2D } from './vision/homography';
 
 type TransportMode = 'simulator' | 'ble';
 
@@ -63,6 +66,11 @@ export function App() {
   const [slot, setSlot] = useState<number>(1);
   const [shot, setShot] = useState<SpinshotShot>(INITIAL_SHOT);
   const [shots, setShots] = useState<SimulatedShotResult[]>([]);
+  const [targetPoint, setTargetPoint] = useState<Point2D | null>({
+    x: 0,
+    y: 34,
+  });
+  const [lastBounce, setLastBounce] = useState<BounceEvent | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
@@ -172,6 +180,20 @@ export function App() {
     const result = mockSpinshot.fireShot(shot);
     appendLog(
       `Sim #${result.shotNumber}: (${result.landing.x.toFixed(1)}, ${result.landing.y.toFixed(1)}) ft · ${result.outcome}`,
+    );
+  };
+
+  const handleTargetChange = (nextTarget: Point2D) => {
+    setTargetPoint(nextTarget);
+    appendLog(
+      `Target set: (${nextTarget.x.toFixed(2)}, ${nextTarget.y.toFixed(2)}) ft`,
+    );
+  };
+
+  const handleBounceDetected = (bounce: BounceEvent) => {
+    setLastBounce(bounce);
+    appendLog(
+      `${bounce.source === 'manual' ? 'Manual' : 'CV'} bounce: (${bounce.actualX.toFixed(2)}, ${bounce.actualY.toFixed(2)}) ft`,
     );
   };
 
@@ -622,6 +644,48 @@ export function App() {
                 />
               )}
 
+              {/* Target reticle (Xt, Yt) synced from Vision Target Mode */}
+              {targetPoint && (
+                <g aria-label="Target landing point">
+                  <circle
+                    cx={toSvgX(targetPoint.x)}
+                    cy={toSvgY(targetPoint.y)}
+                    r="7"
+                    fill="none"
+                    stroke="#38bdf8"
+                    strokeWidth="1.6"
+                  />
+                  <line
+                    x1={toSvgX(targetPoint.x) - 9}
+                    y1={toSvgY(targetPoint.y)}
+                    x2={toSvgX(targetPoint.x) + 9}
+                    y2={toSvgY(targetPoint.y)}
+                    stroke="#38bdf8"
+                    strokeWidth="1.2"
+                  />
+                  <line
+                    x1={toSvgX(targetPoint.x)}
+                    y1={toSvgY(targetPoint.y) - 9}
+                    x2={toSvgX(targetPoint.x)}
+                    y2={toSvgY(targetPoint.y) + 9}
+                    stroke="#38bdf8"
+                    strokeWidth="1.2"
+                  />
+                </g>
+              )}
+
+              {/* CV / Manual detected bounce marker */}
+              {lastBounce && (
+                <circle
+                  cx={toSvgX(lastBounce.actualX)}
+                  cy={toSvgY(lastBounce.actualY)}
+                  r="6.5"
+                  fill="none"
+                  stroke={lastBounce.source === 'manual' ? '#c084fc' : '#34d399'}
+                  strokeWidth="2"
+                />
+              )}
+
               {/* Recent landing scatter */}
               {shots
                 .slice()
@@ -706,6 +770,16 @@ export function App() {
           />
         </section>
       </main>
+
+      <CourtCameraView
+        transportMode={mode}
+        latestShot={latestShot}
+        targetPoint={targetPoint}
+        onTargetChange={handleTargetChange}
+        lastBounce={lastBounce}
+        onBounceDetected={handleBounceDetected}
+        onFireSimShot={handleFireSimShot}
+      />
     </div>
   );
 }
