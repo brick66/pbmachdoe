@@ -68,11 +68,33 @@ export interface TrajectoryPoint {
   z: number;
 }
 
+export type BallCondition = 'fresh' | 'mixed' | 'worn';
+export type RollerCondition = 'clean' | 'dusty' | 'glazed';
+export type HopperLevel = 'full' | 'medium' | 'low';
+export type ApproachDirection = 'up' | 'down' | 'neutral';
+
+export interface MachineCondition {
+  ballCondition: BallCondition;
+  rollerCondition: RollerCondition;
+  hopperLevel: HopperLevel;
+  approachDirection: ApproachDirection;
+  warmupShotsRemaining: number;
+}
+
+export const DEFAULT_MACHINE_CONDITION: MachineCondition = {
+  ballCondition: 'fresh',
+  rollerCondition: 'clean',
+  hopperLevel: 'medium',
+  approachDirection: 'neutral',
+  warmupShotsRemaining: 0,
+};
+
 export interface SimulatorEnvironment {
   windXFtPerSec: number;
   windYFtPerSec: number;
   batteryPct: number;
   shotsFired: number;
+  condition?: Partial<MachineCondition>;
 }
 
 export interface SimulatedShotResult {
@@ -271,6 +293,81 @@ export function simulatePickleballShot(
   const heightNorm = clamp((shot.height - 1) / 49, 0, 1);
   const horizNorm = clamp((shot.horiz - 10) / 10, -1, 1);
 
+  // Resolve machine condition nuisance factors (defaults preserve clean baseline physics)
+  const cond: MachineCondition = {
+    ...DEFAULT_MACHINE_CONDITION,
+    ...(env.condition ?? {}),
+  };
+
+  // Ball condition impact: worn/mixed balls slip more on wheels and scatter wider
+  const ballNoiseMult =
+    cond.ballCondition === 'worn'
+      ? 2.2
+      : cond.ballCondition === 'mixed'
+        ? 1.55
+        : 1.0;
+  const ballSpeedFactor =
+    cond.ballCondition === 'worn'
+      ? 0.96
+      : cond.ballCondition === 'mixed'
+        ? 0.985
+        : 1.0;
+
+  // Dual-roller condition: dusty/glazed rubber reduces grip and spin transfer
+  const rollerNoiseMult =
+    cond.rollerCondition === 'glazed'
+      ? 1.75
+      : cond.rollerCondition === 'dusty'
+        ? 1.3
+        : 1.0;
+  const rollerSpeedFactor =
+    cond.rollerCondition === 'glazed'
+      ? 0.95
+      : cond.rollerCondition === 'dusty'
+        ? 0.985
+        : 1.0;
+  const rollerSpinFactor =
+    cond.rollerCondition === 'glazed'
+      ? 0.82
+      : cond.rollerCondition === 'dusty'
+        ? 0.92
+        : 1.0;
+
+  // Hopper head pressure subtle effect
+  const hopperSpeedFactor =
+    cond.hopperLevel === 'full' ? 1.008 : cond.hopperLevel === 'low' ? 0.992 : 1.0;
+  const hopperNoiseMult = cond.hopperLevel === 'low' ? 1.12 : 1.0;
+
+  // Startup / warm-up instability (first cold shots before wheels & feeder settle)
+  const isColdStart = cond.warmupShotsRemaining > 0;
+  const warmupNoiseMult = isColdStart ? 1.75 : 1.0;
+  const warmupSpeedFactor = isColdStart ? 0.97 : 1.0;
+
+  // Wheel recovery time (feed interval): fast feed (< 4s) at high speed/spin causes RPM sag + scatter
+  const recoveryDeficit = Math.max(0, (4 - clamp(shot.feed, 1, 10)) / 3);
+  const motorLoad = 0.55 * speedNorm + 0.45 * Math.abs(spinNorm);
+  const recoverySpeedFactor = 1 - 0.065 * recoveryDeficit * motorLoad;
+  const recoveryNoiseMult = 1 + 0.85 * recoveryDeficit * (0.4 + 0.6 * motorLoad);
+
+  // Elevation actuator backlash (approaching target height from above vs below)
+  const backlashDeg =
+    cond.approachDirection === 'down'
+      ? 0.75
+      : cond.approachDirection === 'up'
+        ? -0.35
+        : 0;
+
+  // Heteroscedastic mechanical scatter: high speed + heavy spin amplifies wheel slip dispersion
+  const loadNoiseMult = 1 + 0.45 * speedNorm * Math.abs(spinNorm);
+  const effectiveNoiseSigmaFt =
+    noiseSigmaFt *
+    ballNoiseMult *
+    rollerNoiseMult *
+    hopperNoiseMult *
+    warmupNoiseMult *
+    recoveryNoiseMult *
+    loadNoiseMult;
+
   // Battery voltage sag factor: 100% -> 1.00, 0% -> 0.90 (nonlinear knee below 40%)
   const batteryFrac = clamp(env.batteryPct / 100, 0, 1);
   const batteryFactor =
@@ -283,29 +380,43 @@ export function simulatePickleballShot(
   const spinSlipFactor = 1 - 0.075 * spinNorm * spinNorm;
   const heightLoadFactor = 1 - 0.03 * heightNorm * heightNorm;
   const launchSpeedFtPerSec =
-    baseSpeedFtPerSec * spinSlipFactor * heightLoadFactor * batteryFactor;
+    baseSpeedFtPerSec *
+    spinSlipFactor *
+    heightLoadFactor *
+    batteryFactor *
+    ballSpeedFactor *
+    rollerSpeedFactor *
+    hopperSpeedFactor *
+    warmupSpeedFactor *
+    recoverySpeedFactor;
 
   // Nonlinear elevation coupling:
-  // Actuator linkage maps height to 6..36 deg, coupled with spin wheel-pinch deflection
-  // and slight yaw-induced elevation sag at wide horizontal angles.
+  // Actuator linkage maps height (1..50) to 6..46 deg (allowing soft high-arc kitchen drops & lobs),
+  // coupled with spin wheel-pinch deflection and slight yaw-induced elevation sag.
   const baseElevationDeg =
-    6 + 30 * (0.85 * heightNorm + 0.15 * Math.sin(heightNorm * Math.PI * 0.5));
+    6 + 40 * (0.85 * heightNorm + 0.15 * Math.sin(heightNorm * Math.PI * 0.5));
   const spinPinchDeg = -2.4 * spinNorm * (0.4 + 0.6 * speedNorm);
   const horizElevationCouplingDeg = -0.8 * horizNorm * horizNorm;
   const launchElevationDeg = clamp(
-    baseElevationDeg + spinPinchDeg + horizElevationCouplingDeg,
+    baseElevationDeg + spinPinchDeg + horizElevationCouplingDeg + backlashDeg,
     3,
-    45,
+    52,
   );
 
   // Nonlinear azimuth coupling:
-  // Base sweep +/-14.5 deg, slightly tightened at high exit speeds and shifted by spin-yaw torque.
+  // Base sweep +/-20.5 deg (enough to reach both far corners AND +/-8 ft kitchen/net edges),
+  // slightly tightened at high exit speeds and shifted by spin-yaw torque.
   const launchAzimuthDeg =
-    horizNorm * (14.5 - 1.4 * speedNorm * speedNorm) +
+    horizNorm * (20.5 - 1.6 * speedNorm * speedNorm) +
     0.9 * horizNorm * spinNorm * (0.35 + 0.65 * speedNorm);
 
-  // Spin RPM coupled to both spin dial and wheel speed
-  const spinRpm = spinNorm * (1050 + 1850 * Math.pow(speedNorm, 0.85)) * batteryFactor;
+  // Spin RPM coupled to both spin dial, wheel speed, and roller rubber grip
+  const spinRpm =
+    spinNorm *
+    (1050 + 1850 * Math.pow(speedNorm, 0.85)) *
+    batteryFactor *
+    rollerSpinFactor *
+    recoverySpeedFactor;
   const omegaRadPerSec = (spinRpm * 2 * Math.PI) / 60;
 
   // Off-center yaw tilts the spin axis slightly, inducing sidespin coupling
@@ -389,9 +500,9 @@ export function simulatePickleballShot(
 
   const nominalLanding = { x: state.x, y: state.y };
 
-  // Apply Gaussian shot noise (sigma = 0.4 ft)
-  const dx = includeNoise ? sampleGaussian(rng) * noiseSigmaFt : 0;
-  const dy = includeNoise ? sampleGaussian(rng) * noiseSigmaFt : 0;
+  // Apply Gaussian shot noise scaled by mechanical/condition dispersion
+  const dx = includeNoise ? sampleGaussian(rng) * effectiveNoiseSigmaFt : 0;
+  const dy = includeNoise ? sampleGaussian(rng) * effectiveNoiseSigmaFt : 0;
 
   const landing = clearedNet
     ? { x: nominalLanding.x + dx, y: Math.max(0, nominalLanding.y + dy) }
@@ -461,7 +572,9 @@ export class MockSpinshotDriver implements SpinshotBleTransport {
     windYFtPerSec: -0.2,
     batteryPct: 100,
     shotsFired: 0,
+    condition: { ...DEFAULT_MACHINE_CONDITION },
   };
+  private baseNoiseSigmaFt = SHOT_NOISE_SIGMA_FT;
 
   private readonly notificationListeners = new Set<BleNotificationListener>();
   private readonly stateListeners = new Set<BleStateListener>();
@@ -484,7 +597,26 @@ export class MockSpinshotDriver implements SpinshotBleTransport {
   }
 
   getEnvironment(): SimulatorEnvironment {
-    return { ...this.env };
+    return {
+      ...this.env,
+      condition: { ...DEFAULT_MACHINE_CONDITION, ...(this.env.condition ?? {}) },
+    };
+  }
+
+  getNoiseSigmaFt(): number {
+    return this.baseNoiseSigmaFt;
+  }
+
+  setNoiseSigmaFt(sigmaFt: number): void {
+    this.baseNoiseSigmaFt = clamp(sigmaFt, 0, 3.0);
+  }
+
+  setMachineCondition(partial: Partial<MachineCondition>): void {
+    this.env.condition = {
+      ...DEFAULT_MACHINE_CONDITION,
+      ...(this.env.condition ?? {}),
+      ...partial,
+    };
   }
 
   resetEnvironment(overrides: Partial<SimulatorEnvironment> = {}): void {
@@ -493,6 +625,11 @@ export class MockSpinshotDriver implements SpinshotBleTransport {
       windYFtPerSec: overrides.windYFtPerSec ?? -0.2,
       batteryPct: overrides.batteryPct ?? 100,
       shotsFired: overrides.shotsFired ?? 0,
+      condition: {
+        ...DEFAULT_MACHINE_CONDITION,
+        ...(this.env.condition ?? {}),
+        ...(overrides.condition ?? {}),
+      },
     };
   }
 
@@ -609,6 +746,7 @@ export class MockSpinshotDriver implements SpinshotBleTransport {
     const result = simulatePickleballShot(shot, this.env, {
       slot: this.activeSlot,
       shotNumber: this.env.shotsFired,
+      noiseSigmaFt: this.baseNoiseSigmaFt,
     });
 
     for (const listener of this.shotListeners) {
@@ -646,6 +784,14 @@ export class MockSpinshotDriver implements SpinshotBleTransport {
 
   private advanceDrift(): void {
     this.env.shotsFired += 1;
+
+    if (
+      this.env.condition &&
+      typeof this.env.condition.warmupShotsRemaining === 'number' &&
+      this.env.condition.warmupShotsRemaining > 0
+    ) {
+      this.env.condition.warmupShotsRemaining -= 1;
+    }
 
     // Slight battery voltage/charge drain per shot (~0.18% per ball)
     this.env.batteryPct = clamp(this.env.batteryPct - 0.18, 15, 100);

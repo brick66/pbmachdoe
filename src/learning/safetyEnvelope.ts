@@ -32,10 +32,10 @@ export interface SafetyEnvelopeConfig {
 
 export const DEFAULT_SAFETY_ENVELOPE: SafetyEnvelopeConfig = {
   bounds: {
-    horiz: { min: 3, max: 17 },
-    speed: { min: 5, max: 17 },
+    horiz: { min: 1, max: 19 },
+    speed: { min: 2, max: 17 },
     spin: { min: -7, max: 7 },
-    height: { min: 8, max: 42 },
+    height: { min: 8, max: 46 },
   },
   maxStep: {
     horiz: 3,

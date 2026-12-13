@@ -6,6 +6,12 @@ import {
   type SpinshotBleTransport,
   type SpinshotShot,
 } from './ble/spinshotBle';
+import { AdaptiveLabPanel } from './learning/AdaptiveLabPanel';
+import type {
+  FeasibilityProbeRecord,
+  FeasibleCorridor,
+} from './learning/feasibilityExplorer';
+import { StudyWorkflowPanel } from './learning/StudyWorkflowPanel';
 import {
   DEFAULT_SAFETY_ENVELOPE,
   clampShotToSafetyEnvelope,
@@ -53,9 +59,9 @@ type TransportMode = 'simulator' | 'ble';
 
 const INITIAL_SHOT: SpinshotShot = {
   horiz: 10,
-  speed: 11,
-  spin: 2,
-  height: 24,
+  speed: 10,
+  spin: 1,
+  height: 16,
   feed: 4,
 };
 
@@ -81,6 +87,9 @@ export function App() {
   );
   const [slot, setSlot] = useState<number>(1);
   const [shot, setShot] = useState<SpinshotShot>(INITIAL_SHOT);
+  const [simNoiseSigma, setSimNoiseSigma] = useState<number>(
+    SHOT_NOISE_SIGMA_FT,
+  );
   const [shots, setShots] = useState<SimulatedShotResult[]>([]);
   const [targetPoint, setTargetPoint] = useState<Point2D | null>({
     x: 0,
@@ -116,6 +125,11 @@ export function App() {
   );
   const [lastSafetyDecision, setLastSafetyDecision] =
     useState<CensoredShotDecision | null>(null);
+  const [feasibleCorridor, setFeasibleCorridor] =
+    useState<FeasibleCorridor | null>(null);
+  const [stage0Probes, setStage0Probes] = useState<FeasibilityProbeRecord[]>(
+    [],
+  );
 
   const [logs, setLogs] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -161,8 +175,12 @@ export function App() {
   }, [transport]);
 
   useEffect(() => {
+    mockSpinshot.setNoiseSigmaFt(simNoiseSigma);
+  }, [simNoiseSigma]);
+
+  useEffect(() => {
     return mockSpinshot.onShot((result) => {
-      setShots((prev) => [result, ...prev].slice(0, 25));
+      setShots((prev) => [result, ...prev].slice(0, 120));
       const decision = handleCensoredShot(
         result.command,
         {
@@ -579,6 +597,24 @@ export function App() {
                   }
                 />
               </div>
+
+              {mode === 'simulator' && (
+                <div className="field" style={{ gridColumn: '1 / -1' }}>
+                  <label htmlFor="sigma-range">
+                    Simulator Base Shot Noise (σ){' '}
+                    <strong>{simNoiseSigma.toFixed(2)} ft</strong>
+                  </label>
+                  <input
+                    id="sigma-range"
+                    type="range"
+                    min={0}
+                    max={2.5}
+                    step={0.05}
+                    value={simNoiseSigma}
+                    onChange={(e) => setSimNoiseSigma(Number(e.target.value))}
+                  />
+                </div>
+              )}
             </div>
 
             <div className="btn-row">
@@ -802,7 +838,9 @@ export function App() {
               </span>
               <h2>Trajectory &amp; Shot Telemetry</h2>
             </div>
-            <span className="pill">σ = {SHOT_NOISE_SIGMA_FT} ft</span>
+            <span className="pill">
+              σ = {simNoiseSigma.toFixed(2)} ft · {shots.length} shots
+            </span>
           </div>
 
           <div className="court-wrap">
@@ -956,6 +994,64 @@ export function App() {
                 />
               )}
 
+              {/* Stage 0 Safety Margin Box & Uniform 3x3 Grid Target Markers */}
+              {feasibleCorridor && (
+                <g aria-label="Stage 0 safety margin and uniform 3 by 3 court grid">
+                  <rect
+                    x={toSvgX(-(COURT_HALF_WIDTH_FT - feasibleCorridor.marginFt))}
+                    y={toSvgY(COURT_LENGTH_FT - feasibleCorridor.marginFt)}
+                    width={(COURT_WIDTH_FT - 2 * feasibleCorridor.marginFt) * 10}
+                    height={
+                      (COURT_LENGTH_FT -
+                        NET_Y_FT -
+                        2 * feasibleCorridor.marginFt) *
+                      10
+                    }
+                    fill="none"
+                    stroke="#34d399"
+                    strokeOpacity="0.7"
+                    strokeWidth="1.4"
+                    strokeDasharray="4 3"
+                  />
+                  {feasibleCorridor.gridNodes.map((node) => {
+                    const cx = toSvgX(node.targetX);
+                    const cy = toSvgY(node.targetY);
+                    return (
+                      <g key={node.id}>
+                        <circle
+                          cx={cx}
+                          cy={cy}
+                          r="5"
+                          fill="rgba(52, 211, 153, 0.1)"
+                          stroke="#34d399"
+                          strokeOpacity="0.65"
+                          strokeWidth="1"
+                          strokeDasharray="2 1.5"
+                        />
+                        <line
+                          x1={cx - 3.5}
+                          y1={cy}
+                          x2={cx + 3.5}
+                          y2={cy}
+                          stroke="#34d399"
+                          strokeOpacity="0.55"
+                          strokeWidth="0.9"
+                        />
+                        <line
+                          x1={cx}
+                          y1={cy - 3.5}
+                          x2={cx}
+                          y2={cy + 3.5}
+                          stroke="#34d399"
+                          strokeOpacity="0.55"
+                          strokeWidth="0.9"
+                        />
+                      </g>
+                    );
+                  })}
+                </g>
+              )}
+
               {/* Target reticle (Xt, Yt) synced from Vision Target Mode */}
               {targetPoint && (
                 <g aria-label="Target landing point">
@@ -1082,6 +1178,41 @@ export function App() {
           />
         </section>
       </main>
+
+      <StudyWorkflowPanel
+        transportMode={mode}
+        transport={transport}
+        slot={slot}
+        currentShot={shot}
+        onApplyShot={(next) => {
+          setShot(next);
+          setLastCommittedShot(next);
+        }}
+        targetPoint={targetPoint}
+        safetyConfig={safetyConfig}
+        latestFusedReading={lastFusedReading}
+        feasibleCorridor={feasibleCorridor}
+        onCorridorChange={setFeasibleCorridor}
+        onStage0ProbesChange={setStage0Probes}
+        onLog={appendLog}
+      />
+
+      <AdaptiveLabPanel
+        transportMode={mode}
+        transport={transport}
+        slot={slot}
+        currentShot={shot}
+        onApplyShot={(next) => {
+          setShot(next);
+          setLastCommittedShot(next);
+        }}
+        targetPoint={targetPoint}
+        safetyConfig={safetyConfig}
+        latestFusedReading={lastFusedReading}
+        feasibleCorridor={feasibleCorridor}
+        stage0Probes={stage0Probes}
+        onLog={appendLog}
+      />
 
       <DualCameraPanel
         enabled={dualCamEnabled}

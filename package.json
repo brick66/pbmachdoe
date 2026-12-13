@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node --test src/vision/homography.test.ts src/vision/bounceDetector.test.ts src/vision/placementCoach.test.ts src/vision/cameraSync.test.ts src/learning/safetyEnvelope.test.ts",
+    "test": "node --test src/vision/homography.test.ts src/vision/bounceDetector.test.ts src/vision/placementCoach.test.ts src/vision/cameraSync.test.ts src/learning/safetyEnvelope.test.ts src/learning/adaptiveController.test.ts src/learning/doeModel.test.ts src/learning/capabilityStudy.test.ts src/learning/feasibilityExplorer.test.ts",
     "typecheck": "tsc -b --noEmit"
   },
   "dependencies": {
