@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   SpinshotBleDriver,
   spinshotBle,
@@ -6,6 +6,13 @@ import {
   type SpinshotBleTransport,
   type SpinshotShot,
 } from './ble/spinshotBle';
+import {
+  DEFAULT_SAFETY_ENVELOPE,
+  clampShotToSafetyEnvelope,
+  handleCensoredShot,
+  type CensoredShotDecision,
+  type SafetyEnvelopeConfig,
+} from './learning/safetyEnvelope';
 import { isSupabaseConfigured } from './lib/supabase';
 import {
   COURT_HALF_WIDTH_FT,
@@ -30,7 +37,16 @@ import {
   TrajectoryCurveDisplay,
 } from './components/TrajectoryAndSpinDisplay';
 import { CourtCameraView } from './vision/CourtCameraView';
+import { DualCameraPanel } from './vision/DualCameraPanel';
+import { SideCameraView } from './vision/SideCameraView';
 import type { BounceEvent } from './vision/bounceDetector';
+import {
+  dualCameraSync,
+  fuseDualCameraReading,
+  type CameraRole,
+  type FusedBounceReading,
+  type SideCameraEvent,
+} from './vision/cameraSync';
 import type { Point2D } from './vision/homography';
 
 type TransportMode = 'simulator' | 'ble';
@@ -71,6 +87,36 @@ export function App() {
     y: 34,
   });
   const [lastBounce, setLastBounce] = useState<BounceEvent | null>(null);
+  const [dualCamEnabled, setDualCamEnabled] = useState(false);
+  const [cameraRole, setCameraRole] = useState<CameraRole>('primary');
+  const [lastSideEvent, setLastSideEvent] = useState<SideCameraEvent | null>(
+    null,
+  );
+  const [lastFusedReading, setLastFusedReading] =
+    useState<FusedBounceReading | null>(null);
+
+  const [safetyConfig, setSafetyConfig] = useState<SafetyEnvelopeConfig>(
+    () => ({
+      bounds: {
+        horiz: { ...DEFAULT_SAFETY_ENVELOPE.bounds.horiz },
+        speed: { ...DEFAULT_SAFETY_ENVELOPE.bounds.speed },
+        spin: { ...DEFAULT_SAFETY_ENVELOPE.bounds.spin },
+        height: { ...DEFAULT_SAFETY_ENVELOPE.bounds.height },
+      },
+      maxStep: { ...DEFAULT_SAFETY_ENVELOPE.maxStep },
+      netHitHeightBump: DEFAULT_SAFETY_ENVELOPE.netHitHeightBump,
+      nominalSafeShot: { ...DEFAULT_SAFETY_ENVELOPE.nominalSafeShot },
+    }),
+  );
+  const [showSafetyConfig, setShowSafetyConfig] = useState(false);
+  const [lastCommittedShot, setLastCommittedShot] =
+    useState<SpinshotShot | null>(null);
+  const [lastInBoundsShot, setLastInBoundsShot] = useState<SpinshotShot | null>(
+    null,
+  );
+  const [lastSafetyDecision, setLastSafetyDecision] =
+    useState<CensoredShotDecision | null>(null);
+
   const [logs, setLogs] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
@@ -82,7 +128,7 @@ export function App() {
     [mode],
   );
 
-  const appendLog = (entry: string) => {
+  const appendLog = useCallback((entry: string) => {
     const ts = new Date().toLocaleTimeString([], {
       hour12: false,
       hour: '2-digit',
@@ -90,7 +136,7 @@ export function App() {
       second: '2-digit',
     });
     setLogs((prev) => [`[${ts}] ${entry}`, ...prev].slice(0, 24));
-  };
+  }, []);
 
   useEffect(() => {
     setConnState(transport.state);
@@ -117,8 +163,59 @@ export function App() {
   useEffect(() => {
     return mockSpinshot.onShot((result) => {
       setShots((prev) => [result, ...prev].slice(0, 25));
+      const decision = handleCensoredShot(
+        result.command,
+        {
+          actualX: result.landing.x,
+          actualY: result.landing.y,
+          clearedNet: result.clearedNet,
+        },
+        lastInBoundsShot,
+        safetyConfig,
+      );
+      setLastSafetyDecision(decision);
+      if (decision.lastInBoundsShot) {
+        setLastInBoundsShot(decision.lastInBoundsShot);
+      }
     });
-  }, []);
+  }, [lastInBoundsShot, safetyConfig]);
+
+  useEffect(() => {
+    return dualCameraSync.onSideEvent((sideEvent) => {
+      setLastSideEvent(sideEvent);
+      const fused = fuseDualCameraReading(
+        lastBounce
+          ? {
+              actualX: lastBounce.actualX,
+              actualY: lastBounce.actualY,
+              timestampMs: lastBounce.timestampMs,
+            }
+          : null,
+        sideEvent,
+      );
+      if (fused) {
+        setLastFusedReading(fused);
+        const decision = handleCensoredShot(
+          shot,
+          {
+            actualX: fused.actualX,
+            actualY: fused.actualY,
+            clearedNet: fused.type !== 'NET_HIT',
+            explicitClass: fused.type,
+          },
+          lastInBoundsShot,
+          safetyConfig,
+        );
+        setLastSafetyDecision(decision);
+        if (decision.lastInBoundsShot) {
+          setLastInBoundsShot(decision.lastInBoundsShot);
+        }
+        appendLog(
+          `Fused ${fused.type}: (${fused.actualX.toFixed(1)}, ${fused.actualY.toFixed(1)}) ft`,
+        );
+      }
+    });
+  }, [lastBounce, shot, lastInBoundsShot, safetyConfig, appendLog]);
 
   const handleModeSwitch = async (nextMode: TransportMode) => {
     if (nextMode === mode) return;
@@ -156,7 +253,17 @@ export function App() {
 
   const handleWriteDrill = () => {
     void runAction('Write Drill', async () => {
-      const packet = await transport.writeSingleShotDrill(slot, shot);
+      const clamped = clampShotToSafetyEnvelope(
+        shot,
+        lastCommittedShot,
+        safetyConfig,
+      );
+      if (clamped.wasClamped) {
+        setShot(clamped.shot);
+        appendLog(`Safety clamped: ${clamped.reasons.join(', ')}`);
+      }
+      const packet = await transport.writeSingleShotDrill(slot, clamped.shot);
+      setLastCommittedShot(clamped.shot);
       appendLog(`TX 0x51 slot ${slot} (${packet.length}B)`);
     });
   };
@@ -177,7 +284,17 @@ export function App() {
 
   const handleFireSimShot = () => {
     setErrorMsg(null);
-    const result = mockSpinshot.fireShot(shot);
+    const clamped = clampShotToSafetyEnvelope(
+      shot,
+      lastCommittedShot,
+      safetyConfig,
+    );
+    if (clamped.wasClamped) {
+      setShot(clamped.shot);
+      appendLog(`Safety clamped: ${clamped.reasons.join(', ')}`);
+    }
+    setLastCommittedShot(clamped.shot);
+    const result = mockSpinshot.fireShot(clamped.shot);
     appendLog(
       `Sim #${result.shotNumber}: (${result.landing.x.toFixed(1)}, ${result.landing.y.toFixed(1)}) ft · ${result.outcome}`,
     );
@@ -192,9 +309,42 @@ export function App() {
 
   const handleBounceDetected = (bounce: BounceEvent) => {
     setLastBounce(bounce);
+    const fused = fuseDualCameraReading(
+      {
+        actualX: bounce.actualX,
+        actualY: bounce.actualY,
+        timestampMs: bounce.timestampMs,
+      },
+      dualCamEnabled ? lastSideEvent : null,
+    );
+    setLastFusedReading(fused);
+    if (fused) {
+      const decision = handleCensoredShot(
+        shot,
+        {
+          actualX: fused.actualX,
+          actualY: fused.actualY,
+          clearedNet: fused.type !== 'NET_HIT',
+          explicitClass: fused.type,
+        },
+        lastInBoundsShot,
+        safetyConfig,
+      );
+      setLastSafetyDecision(decision);
+      if (decision.lastInBoundsShot) {
+        setLastInBoundsShot(decision.lastInBoundsShot);
+      }
+    }
     appendLog(
       `${bounce.source === 'manual' ? 'Manual' : 'CV'} bounce: (${bounce.actualX.toFixed(2)}, ${bounce.actualY.toFixed(2)}) ft`,
     );
+  };
+
+  const handleApplySafeRecovery = () => {
+    if (!lastSafetyDecision) return;
+    setShot(lastSafetyDecision.nextShot);
+    setLastCommittedShot(lastSafetyDecision.nextShot);
+    appendLog(`Applied safe recovery: ${lastSafetyDecision.actionSummary}`);
   };
 
   const latestShot = shots[0] ?? null;
@@ -463,6 +613,168 @@ export function App() {
                 </>
               )}
             </div>
+          </section>
+
+          <section className="card">
+            <div className="card-header">
+              <div>
+                <span className="card-kicker">Safety Envelope &amp; Censored Shots</span>
+                <h2>Bounds &amp; Recovery Guard</h2>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '0.32rem 0.65rem', fontSize: '0.76rem' }}
+                onClick={() => setShowSafetyConfig((v) => !v)}
+              >
+                {showSafetyConfig ? 'Hide Bounds' : 'Edit Bounds'}
+              </button>
+            </div>
+
+            <div className="metrics-grid">
+              <div className="metric">
+                <div className="metric-label">Classification</div>
+                <div
+                  className={`metric-val ${
+                    lastSafetyDecision?.classification === 'IN_BOUNDS'
+                      ? 'ok'
+                      : lastSafetyDecision?.classification === 'NET_HIT'
+                        ? 'err'
+                        : lastSafetyDecision
+                          ? 'warn'
+                          : ''
+                  }`}
+                >
+                  {lastSafetyDecision?.classification ?? '—'}
+                </div>
+              </div>
+              <div className="metric">
+                <div className="metric-label">Jacobian Guard</div>
+                <div
+                  className={`metric-val ${
+                    lastSafetyDecision
+                      ? lastSafetyDecision.updateJacobian
+                        ? 'ok'
+                        : 'warn'
+                      : ''
+                  }`}
+                >
+                  {lastSafetyDecision
+                    ? lastSafetyDecision.updateJacobian
+                      ? 'Update OK'
+                      : 'Censored (Skip)'
+                    : 'Ready'}
+                </div>
+              </div>
+            </div>
+
+            {lastSafetyDecision && (
+              <div className="vision-hint">
+                {lastSafetyDecision.actionSummary}
+              </div>
+            )}
+
+            {lastSafetyDecision && !lastSafetyDecision.updateJacobian && (
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleApplySafeRecovery}
+                >
+                  Apply Safe Recovery (H:{lastSafetyDecision.nextShot.horiz} Spd:
+                  {lastSafetyDecision.nextShot.speed} Ht:
+                  {lastSafetyDecision.nextShot.height})
+                </button>
+              </div>
+            )}
+
+            {showSafetyConfig && (
+              <div className="hsv-panel">
+                <div className="slider-grid">
+                  <div className="field">
+                    <label>
+                      Horiz Bounds{' '}
+                      <strong>
+                        {safetyConfig.bounds.horiz.min}–{safetyConfig.bounds.horiz.max} (Δ±{safetyConfig.maxStep.horiz})
+                      </strong>
+                    </label>
+                    <input
+                      type="range"
+                      min={1}
+                      max={6}
+                      value={safetyConfig.maxStep.horiz}
+                      onChange={(e) =>
+                        setSafetyConfig((c) => ({
+                          ...c,
+                          maxStep: { ...c.maxStep, horiz: Number(e.target.value) },
+                        }))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>
+                      Speed Max / Step{' '}
+                      <strong>
+                        ≤{safetyConfig.bounds.speed.max} (Δ±{safetyConfig.maxStep.speed})
+                      </strong>
+                    </label>
+                    <input
+                      type="range"
+                      min={10}
+                      max={20}
+                      value={safetyConfig.bounds.speed.max}
+                      onChange={(e) =>
+                        setSafetyConfig((c) => ({
+                          ...c,
+                          bounds: {
+                            ...c.bounds,
+                            speed: { ...c.bounds.speed, max: Number(e.target.value) },
+                          },
+                        }))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>
+                      Height Bounds{' '}
+                      <strong>
+                        {safetyConfig.bounds.height.min}–{safetyConfig.bounds.height.max} (Δ±{safetyConfig.maxStep.height})
+                      </strong>
+                    </label>
+                    <input
+                      type="range"
+                      min={2}
+                      max={10}
+                      value={safetyConfig.maxStep.height}
+                      onChange={(e) =>
+                        setSafetyConfig((c) => ({
+                          ...c,
+                          maxStep: { ...c.maxStep, height: Number(e.target.value) },
+                        }))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>
+                      NET_HIT Height Bump{' '}
+                      <strong>+{safetyConfig.netHitHeightBump}</strong>
+                    </label>
+                    <input
+                      type="range"
+                      min={1}
+                      max={8}
+                      value={safetyConfig.netHitHeightBump}
+                      onChange={(e) =>
+                        setSafetyConfig((c) => ({
+                          ...c,
+                          netHitHeightBump: Number(e.target.value),
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </section>
 
           <section className="card">
@@ -771,15 +1083,30 @@ export function App() {
         </section>
       </main>
 
-      <CourtCameraView
+      <DualCameraPanel
+        enabled={dualCamEnabled}
+        onToggleEnabled={setDualCamEnabled}
+        role={cameraRole}
+        onRoleChange={setCameraRole}
         transportMode={mode}
-        latestShot={latestShot}
-        targetPoint={targetPoint}
-        onTargetChange={handleTargetChange}
-        lastBounce={lastBounce}
-        onBounceDetected={handleBounceDetected}
-        onFireSimShot={handleFireSimShot}
+        lastSideEvent={lastSideEvent}
+        lastFusedReading={lastFusedReading}
+        onLog={appendLog}
       />
+
+      {!dualCamEnabled || cameraRole === 'primary' ? (
+        <CourtCameraView
+          transportMode={mode}
+          latestShot={latestShot}
+          targetPoint={targetPoint}
+          onTargetChange={handleTargetChange}
+          lastBounce={lastBounce}
+          onBounceDetected={handleBounceDetected}
+          onFireSimShot={handleFireSimShot}
+        />
+      ) : (
+        <SideCameraView transportMode={mode} onLog={appendLog} />
+      )}
     </div>
   );
 }

@@ -31,6 +31,7 @@ import {
   type Point2D,
   type QuadPoints,
 } from './homography';
+import { evaluateCameraPlacement } from './placementCoach';
 
 export type CameraInteractionMode = 'calibrate' | 'target';
 
@@ -432,6 +433,16 @@ export function CourtCameraView({
       };
     }
   }, [pins]);
+
+  const placementAssessment = useMemo(
+    () =>
+      evaluateCameraPlacement(
+        pins,
+        { width: CANVAS_W, height: CANVAS_H },
+        homographyResult.model,
+      ),
+    [pins, homographyResult.model],
+  );
 
   useEffect(() => {
     detectorRef.current.setHomography(homographyResult.model);
@@ -901,6 +912,10 @@ export function CourtCameraView({
         </div>
 
         <div className="vision-badges">
+          <span className={`quality-badge ${placementAssessment.quality}`}>
+            <span className={`pill-dot ${placementAssessment.quality === 'green' ? 'ok' : placementAssessment.quality === 'red' ? 'err' : ''}`} />
+            Setup: {placementAssessment.badgeLabel} ({placementAssessment.conditioningScore}/100)
+          </span>
           <span className="pill">
             <span className={`pill-dot ${homographyResult.model ? 'ok' : 'err'}`} />
             Homography: {homographyResult.model ? 'Calibrated' : 'Invalid'}
@@ -1058,6 +1073,38 @@ export function CourtCameraView({
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
         />
+      </div>
+
+      {/* Camera Placement Coach Readout & Physical Hints */}
+      <div className={`coach-bar ${placementAssessment.quality}`}>
+        <div className="coach-stats">
+          <span>
+            Far Baseline:{' '}
+            <strong>
+              {placementAssessment.farBaselinePxPerFt.toFixed(1)} px/ft
+            </strong>{' '}
+            ({placementAssessment.farBaselineHdPxPerFt.toFixed(1)} HD)
+          </span>
+          <span>
+            Conditioning:{' '}
+            <strong>{placementAssessment.conditioningScore}/100</strong>
+          </span>
+          <span>
+            Far Depth Precision:{' '}
+            <strong>
+              {Number.isFinite(placementAssessment.farDepthFtPerPx)
+                ? `${placementAssessment.farDepthFtPerPx.toFixed(2)} ft/px`
+                : '—'}
+            </strong>
+          </span>
+        </div>
+        <div className="coach-hints">
+          {placementAssessment.hints.map((hint, idx) => (
+            <span key={`${hint}-${idx}`} className="coach-hint-chip">
+              {hint}
+            </span>
+          ))}
+        </div>
       </div>
 
       {/* Telemetry Readouts */}
