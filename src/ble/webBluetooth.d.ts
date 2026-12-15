@@ -1,5 +1,7 @@
+type BluetoothServiceUUID = string | number;
+
 interface BluetoothLEScanFilterInit {
-  services?: Array<string | number>;
+  services?: BluetoothServiceUUID[];
   name?: string;
   namePrefix?: string;
 }
@@ -7,11 +9,11 @@ interface BluetoothLEScanFilterInit {
 type RequestDeviceOptions =
   | {
       filters: BluetoothLEScanFilterInit[];
-      optionalServices?: Array<string | number>;
+      optionalServices?: BluetoothServiceUUID[];
     }
   | {
       acceptAllDevices: true;
-      optionalServices?: Array<string | number>;
+      optionalServices?: BluetoothServiceUUID[];
     };
 
 interface BluetoothCharacteristicProperties {
@@ -44,8 +46,11 @@ interface BluetoothRemoteGATTService extends EventTarget {
   readonly uuid: string;
   readonly isPrimary: boolean;
   getCharacteristic(
-    characteristic: string | number,
+    characteristic: BluetoothServiceUUID,
   ): Promise<BluetoothRemoteGATTCharacteristic>;
+  getCharacteristics?(
+    characteristic?: BluetoothServiceUUID,
+  ): Promise<BluetoothRemoteGATTCharacteristic[]>;
 }
 
 interface BluetoothRemoteGATTServer {
@@ -54,8 +59,11 @@ interface BluetoothRemoteGATTServer {
   connect(): Promise<BluetoothRemoteGATTServer>;
   disconnect(): void;
   getPrimaryService(
-    service: string | number,
+    service: BluetoothServiceUUID,
   ): Promise<BluetoothRemoteGATTService>;
+  getPrimaryServices?(
+    service?: BluetoothServiceUUID,
+  ): Promise<BluetoothRemoteGATTService[]>;
 }
 
 interface BluetoothDevice extends EventTarget {

@@ -2,6 +2,35 @@ export const NUS_SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 export const NUS_WRITE_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
 export const NUS_NOTIFY_CHAR_UUID = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
 
+const EXTRA_OPTIONAL_SERVICES: BluetoothServiceUUID[] = [
+  NUS_SERVICE_UUID,
+  0xffe0,
+  0xffe5,
+  0xfff0,
+  0x1800,
+  0x1801,
+  0x180a,
+  0x180f,
+];
+
+/** Fire-and-forget diagnostic logger (never awaited before requestDevice so user gesture stays intact). */
+export function postBleDebugLog(
+  event: string,
+  details: Record<string, unknown> = {},
+): void {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return;
+  try {
+    void fetch('/__ble-log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event, ...details }),
+      keepalive: true,
+    }).catch(() => undefined);
+  } catch {
+    // Ignore dev logger failures
+  }
+}
+
 export const BLE_MAX_CHUNK_BYTES = 20;
 export const BLE_CHUNK_DELAY_MS = 100;
 
@@ -46,6 +75,74 @@ export interface SpinshotBleTransport {
   writeSingleShotDrill(slot: number, shot: SpinshotShot): Promise<Uint8Array>;
   onNotification(listener: BleNotificationListener): () => void;
   onStateChange(listener: BleStateListener): () => void;
+}
+
+export interface SpinshotTelemetryUpdate {
+  kind: 'version' | 'status' | 'text' | 'binary';
+  ascii: string | null;
+  firmwareVersion?: string;
+  isRunning?: boolean | null;
+  rawStatus?: string;
+}
+
+/**
+ * Decodes a BLE notification payload as printable ASCII text (trimmed of trailing CR/LF),
+ * or returns null if the payload contains non-printable binary bytes.
+ */
+export function decodeBleAscii(bytes: Uint8Array): string | null {
+  if (bytes.byteLength === 0) return null;
+  let text = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const b = bytes[i];
+    if (b === 0x0a || b === 0x0d || b === 0x09) {
+      text += String.fromCharCode(b);
+    } else if (b >= 0x20 && b <= 0x7e) {
+      text += String.fromCharCode(b);
+    } else {
+      return null;
+    }
+  }
+  const trimmed = text.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Parses real Spinshot BLE ASCII status & firmware replies:
+ * - "VER: 6.2.6_P_3" -> firmware version
+ * - "P 1 1201510 611 7" -> running (leading state digit '1')
+ * - "P 1 3201510 611 5" -> stopped (leading state digit '3')
+ */
+export function parseSpinshotNotification(
+  bytes: Uint8Array,
+): SpinshotTelemetryUpdate {
+  const ascii = decodeBleAscii(bytes);
+  if (ascii === null) {
+    return { kind: 'binary', ascii: null };
+  }
+
+  const verMatch = /^VER:\s*(.+)$/i.exec(ascii);
+  if (verMatch) {
+    return {
+      kind: 'version',
+      ascii,
+      firmwareVersion: verMatch[1].trim(),
+    };
+  }
+
+  const statusMatch = /^P\s+\d+\s+(\d+)/.exec(ascii);
+  if (statusMatch) {
+    const leadDigit = statusMatch[1][0];
+    const isRunning =
+      leadDigit === '1' ? true : leadDigit === '3' ? false : null;
+    return {
+      kind: 'status',
+      ascii,
+      isRunning,
+      rawStatus: ascii,
+    };
+  }
+
+  return { kind: 'text', ascii };
 }
 
 function toByte(value: number, label: string): number {
@@ -211,23 +308,54 @@ export class SpinshotBleDriver implements SpinshotBleTransport {
       const requestOptions: RequestDeviceOptions = options.acceptAllDevices
         ? {
             acceptAllDevices: true,
-            optionalServices: [NUS_SERVICE_UUID],
+            optionalServices: EXTRA_OPTIONAL_SERVICES,
           }
         : options.namePrefix
           ? {
               filters: [{ namePrefix: options.namePrefix }],
-              optionalServices: [NUS_SERVICE_UUID],
+              optionalServices: EXTRA_OPTIONAL_SERVICES,
             }
           : {
               filters: [
                 { services: [NUS_SERVICE_UUID] },
                 { namePrefix: 'Spinshot' },
                 { namePrefix: 'SPINSHOT' },
+                { namePrefix: 'spinshot' },
               ],
-              optionalServices: [NUS_SERVICE_UUID],
+              optionalServices: EXTRA_OPTIONAL_SERVICES,
             };
 
+      postBleDebugLog('connect_start', {
+        ua: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
+        isSecureContext:
+          typeof window !== 'undefined' ? window.isSecureContext : false,
+        origin:
+          typeof window !== 'undefined' ? window.location.origin : 'unknown',
+        acceptAllDevices: Boolean(options.acceptAllDevices),
+        requestOptions,
+      });
+
+      if (typeof navigator.bluetooth.getAvailability === 'function') {
+        void navigator.bluetooth
+          .getAvailability()
+          .then((avail) => postBleDebugLog('bt_availability', { avail }))
+          .catch((e) =>
+            postBleDebugLog('bt_availability_err', {
+              error: e instanceof Error ? `${e.name}: ${e.message}` : String(e),
+            }),
+          );
+      }
+
+      const t0 = Date.now();
       const device = await navigator.bluetooth.requestDevice(requestOptions);
+      postBleDebugLog('device_selected', {
+        elapsedMs: Date.now() - t0,
+        id: device.id,
+        name: device.name ?? null,
+        hasGatt: Boolean(device.gatt),
+        gattConnectedBefore: Boolean(device.gatt?.connected),
+      });
+
       if (!device.gatt) {
         throw new Error('Selected BLE device does not expose a GATT server.');
       }
@@ -235,8 +363,79 @@ export class SpinshotBleDriver implements SpinshotBleTransport {
       this.device = device;
       device.addEventListener('gattserverdisconnected', this.handleDisconnected);
 
-      const server = await device.gatt.connect();
-      const service = await server.getPrimaryService(NUS_SERVICE_UUID);
+      let server: BluetoothRemoteGATTServer;
+      try {
+        postBleDebugLog('gatt_connect_attempt', { attempt: 1, name: device.name ?? null });
+        server = await device.gatt.connect();
+      } catch (firstErr) {
+        postBleDebugLog('gatt_connect_retry', {
+          attempt: 1,
+          error:
+            firstErr instanceof Error
+              ? `${firstErr.name}: ${firstErr.message}`
+              : String(firstErr),
+        });
+        await sleep(350);
+        server = await device.gatt.connect();
+      }
+
+      postBleDebugLog('gatt_connected', {
+        connected: server.connected,
+        name: device.name ?? null,
+      });
+
+      // Log all visible primary services & characteristics for diagnostics
+      const discoveredServices: Array<{ uuid: string; chars: string[] }> = [];
+      try {
+        const svcs = (await server.getPrimaryServices?.()) ?? [];
+        for (const s of svcs) {
+          const charLabels: string[] = [];
+          try {
+            const chars = (await s.getCharacteristics?.()) ?? [];
+            for (const c of chars) {
+              const p = c.properties;
+              const props = [
+                p.read ? 'R' : '',
+                p.write ? 'W' : '',
+                p.writeWithoutResponse ? 'WNR' : '',
+                p.notify ? 'N' : '',
+                p.indicate ? 'I' : '',
+              ]
+                .filter(Boolean)
+                .join('/');
+              charLabels.push(`${c.uuid}[${props}]`);
+            }
+          } catch {
+            // Ignore per-service characteristic errors
+          }
+          discoveredServices.push({ uuid: s.uuid, chars: charLabels });
+        }
+        postBleDebugLog('gatt_services_discovered', {
+          name: device.name ?? null,
+          count: discoveredServices.length,
+          services: discoveredServices,
+        });
+      } catch (discErr) {
+        postBleDebugLog('gatt_services_discovery_err', {
+          error:
+            discErr instanceof Error
+              ? `${discErr.name}: ${discErr.message}`
+              : String(discErr),
+        });
+      }
+
+      let service: BluetoothRemoteGATTService;
+      try {
+        service = await server.getPrimaryService(NUS_SERVICE_UUID);
+      } catch {
+        const foundServices =
+          discoveredServices.length > 0
+            ? discoveredServices.map((s) => s.uuid).join(', ')
+            : 'none visible';
+        throw new Error(
+          `Connected to "${device.name ?? 'BLE Device'}", but Nordic UART Service (${NUS_SERVICE_UUID}) was not found. Exposed GATT services: ${foundServices}`,
+        );
+      }
       const writeChar = await service.getCharacteristic(NUS_WRITE_CHAR_UUID);
       const notifyChar = await service.getCharacteristic(NUS_NOTIFY_CHAR_UUID);
 
@@ -248,9 +447,19 @@ export class SpinshotBleDriver implements SpinshotBleTransport {
         this.handleCharacteristicValueChanged,
       );
       await notifyChar.startNotifications();
+      postBleDebugLog('nus_ready', {
+        name: device.name ?? null,
+        writeProps: writeChar.properties,
+        notifyProps: notifyChar.properties,
+      });
 
       this.setState('connected');
     } catch (error) {
+      postBleDebugLog('connect_error', {
+        name: error instanceof Error ? error.name : 'UnknownError',
+        message: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack : undefined,
+      });
       await this.cleanup();
       this.setState('disconnected');
       throw error;
@@ -320,6 +529,9 @@ export class SpinshotBleDriver implements SpinshotBleTransport {
   }
 
   private readonly handleDisconnected = (): void => {
+    postBleDebugLog('gatt_disconnected', {
+      name: this.device?.name ?? null,
+    });
     void this.cleanup().finally(() => {
       this.setState('disconnected');
     });
@@ -334,6 +546,15 @@ export class SpinshotBleDriver implements SpinshotBleTransport {
     const data = new Uint8Array(
       value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
     );
+    const parsed = parseSpinshotNotification(data);
+    postBleDebugLog('rx_notify', {
+      len: data.byteLength,
+      ascii: parsed.ascii,
+      kind: parsed.kind,
+      hex: Array.from(data)
+        .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
+        .join(' '),
+    });
     for (const listener of this.notificationListeners) {
       listener(data);
     }

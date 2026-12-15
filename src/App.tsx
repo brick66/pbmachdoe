@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   SpinshotBleDriver,
+  parseSpinshotNotification,
   spinshotBle,
   type BleConnectionState,
   type SpinshotBleTransport,
@@ -85,6 +86,8 @@ export function App() {
   const [deviceName, setDeviceName] = useState<string | null>(
     mockSpinshot.deviceName,
   );
+  const [firmwareVersion, setFirmwareVersion] = useState<string | null>(null);
+  const [machineRunning, setMachineRunning] = useState<boolean | null>(null);
   const [slot, setSlot] = useState<number>(1);
   const [shot, setShot] = useState<SpinshotShot>(INITIAL_SHOT);
   const [simNoiseSigma, setSimNoiseSigma] = useState<number>(
@@ -155,24 +158,42 @@ export function App() {
   useEffect(() => {
     setConnState(transport.state);
     setDeviceName(transport.deviceName);
+    setFirmwareVersion(null);
+    setMachineRunning(null);
 
     const offState = transport.onStateChange((nextState, nextName) => {
       setConnState(nextState);
       setDeviceName(nextName);
+      if (nextState === 'disconnected') {
+        setFirmwareVersion(null);
+        setMachineRunning(null);
+      }
       appendLog(
         `State -> ${nextState}${nextName ? ` (${nextName})` : ''}`,
       );
     });
 
     const offNotify = transport.onNotification((payload) => {
-      appendLog(`RX (${payload.length}B): ${formatHex(payload)}`);
+      const parsed = parseSpinshotNotification(payload);
+      if (parsed.kind === 'version' && parsed.firmwareVersion) {
+        setFirmwareVersion(parsed.firmwareVersion);
+      } else if (parsed.kind === 'status' && parsed.isRunning !== undefined) {
+        setMachineRunning(parsed.isRunning);
+      }
+      if (parsed.ascii) {
+        appendLog(
+          `RX (${payload.length}B): "${parsed.ascii}" [${formatHex(payload)}]`,
+        );
+      } else {
+        appendLog(`RX (${payload.length}B): ${formatHex(payload)}`);
+      }
     });
 
     return () => {
       offState();
       offNotify();
     };
-  }, [transport]);
+  }, [transport, appendLog]);
 
   useEffect(() => {
     mockSpinshot.setNoiseSigmaFt(simNoiseSigma);
@@ -267,6 +288,12 @@ export function App() {
     } else {
       void runAction('Connect', () => transport.connect());
     }
+  };
+
+  const handleScanAllBle = () => {
+    void runAction('Scan All BLE', () =>
+      transport.connect({ acceptAllDevices: true }),
+    );
   };
 
   const handleWriteDrill = () => {
@@ -431,6 +458,20 @@ export function App() {
                 : 'Disconnected'}
           </span>
 
+          {firmwareVersion && (
+            <span className="pill" title="Spinshot machine firmware version">
+              <span className="pill-dot ok" />
+              FW: {firmwareVersion}
+            </span>
+          )}
+
+          {machineRunning !== null && (
+            <span className="pill" title="Live machine running state from BLE telemetry">
+              <span className={`pill-dot ${machineRunning ? 'ok' : ''}`} />
+              {machineRunning ? 'Running' : 'Stopped'}
+            </span>
+          )}
+
           <span className="pill">
             <span className={`pill-dot ${isSupabaseConfigured ? 'ok' : ''}`} />
             Supabase: {isSupabaseConfigured ? 'Ready' : 'No env'}
@@ -475,6 +516,17 @@ export function App() {
                     ? 'Connect Simulator'
                     : 'Pair Spinshot BLE'}
               </button>
+              {mode === 'ble' && connState !== 'connected' && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy || !hasWebBluetooth}
+                  title="Show every nearby BLE device (unfiltered) if Spinshot does not appear under the default NUS/name filter"
+                  onClick={handleScanAllBle}
+                >
+                  Scan All BLE
+                </button>
+              )}
               <button
                 type="button"
                 className="btn"
